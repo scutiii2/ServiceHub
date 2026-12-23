@@ -5,5 +5,5 @@ RUN pip install --no-cache-dir "fastapi>=0.115" "uvicorn>=0.30" "httpx>=0.27" "d
 COPY src ./src
 COPY web ./web
 EXPOSE 29880
-HEALTHCHECK --interval=15s --timeout=5s CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:29880/healthz')"
+HEALTHCHECK --interval=15s --timeout=5s CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:29880/health')"
 CMD ["python", "src/app.py"]
