@@ -33,6 +33,7 @@ WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 DOCKER_HOST = os.environ.get("HUB_DOCKER_HOST", "host.docker.internal")  # how this container reaches ports published on the host
 PROBE_TIMEOUT = 3.0
 HEALTH_TIMEOUT = 6.0  # MiniCPM /health takes ~2 s while Ollama is down
+PROXY_TIMEOUT = 600.0  # image builds and large files answer late
 HOP = {"connection", "keep-alive", "transfer-encoding", "te", "upgrade", "proxy-authorization",
        "proxy-authenticate", "trailers", "host", "content-length"}
 
@@ -196,7 +197,7 @@ def create_app(registry: Registry | None = None, client: httpx.AsyncClient | Non
 
         def since(row: dict) -> int | None:
             last = known.get(row["id"])
-            return last["since"] if last and last["tone"] == tone_of(row) else None  # the monitor may not know a new state yet
+            return last["since"] if last and last["seen"] and last["tone"] == tone_of(row) else None  # the monitor may not know a new state yet
 
         return [{**r, "since": since(r)} for r in rows]
 
@@ -297,7 +298,8 @@ def create_app(registry: Registry | None = None, client: httpx.AsyncClient | Non
         headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP | {"origin", "referer", "x-hub-password"}}
         try:
             up = await http.send(
-                http.build_request(request.method, target, headers=headers, content=request.stream()),
+                http.build_request(request.method, target, headers=headers, content=request.stream(),
+                                   timeout=httpx.Timeout(PROXY_TIMEOUT, connect=HEALTH_TIMEOUT)),
                 stream=True,
             )
         except httpx.HTTPError as e:
