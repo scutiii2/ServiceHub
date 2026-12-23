@@ -29,6 +29,9 @@ const locked = computed(() => config.value?.control_enabled === false)
 const password = ref('')
 const error = ref('')
 const busy = ref(false)
+const { data: services } = useData('services')
+/** Other services of the same compose project: the action reaches them too. */
+const others = computed(() => props.service.project ? (services.value ?? []).filter(({ id: other, project }) => other !== props.service.id && project === props.service.project).map(({ name }) => name) : [])
 const submit = ref<HTMLButtonElement>()
 const field = ref<InstanceType<typeof PasswordField>>()
 watch(open, () => { password.value = error.value = '' })
@@ -46,6 +49,7 @@ async function run() {
       throw caught
     }
     await refresh(api, 'services').catch(() => {})
+    void refresh(api, 'history').catch(() => {})
   }, { lazy: true, loading: words.value.loading })
   busy.value = false
   if (!result?.ok) return field.value?.focus()
@@ -66,7 +70,7 @@ async function run() {
       </div>
     </template>
     <form v-else novalidate @submit.prevent="run">
-      <p>This applies to {{ targetOf(service) }}<template v-if="service.members.length > 1"> with {{ service.members.length }} containers</template>.</p>
+      <p>This applies to {{ targetOf(service) }}<template v-if="service.members.length > 1"> with {{ service.members.length }} containers</template>.<template v-if="others.length"> It also reaches <strong>{{ others.join(', ') }}</strong>.</template></p>
       <div class="field">
         <label :for="`${id}-password`">Admin password</label>
         <PasswordField :id="`${id}-password`" ref="field" v-model="password" autofocus autocomplete="off" placeholder="Asked for every action" :aria-invalid="!!error" :aria-describedby="`${id}-error`" />

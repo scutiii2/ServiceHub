@@ -15,6 +15,18 @@ export interface ServiceFields {
   /** Never in the frame. */
   new_tab: boolean
 }
+export interface Container {
+  name: string
+  state: string
+  exit_code: number | null
+  /** Docker ended it because it used too much memory. */
+  oom: boolean
+  /** When it started, or when it ended. */
+  since: string | null
+  /** In percent of one core; null until it was measured twice. */
+  cpu: number | null
+  mem: number | null
+}
 export interface Service extends ServiceFields {
   id: string
   /** Its /health answers. */
@@ -24,7 +36,24 @@ export interface Service extends ServiceFields {
   state: string | null
   members: string[]
   project: string | null
+  containers: Container[]
+  /** Start of its state now, in seconds; null when the hub does not know it yet. */
+  since: number | null
 }
+
+export type Tone = 'ok' | 'part' | 'fail'
+export interface HubEvent { at: number; service: string; tone: Tone; text: string }
+export interface History {
+  /** Start of the first half hour, in seconds. */
+  start: number
+  /** 48 half hours, oldest first; null while the hub was off. */
+  services: Record<string, { day: (Tone | null)[]; uptime: number }>
+  /** Newest first. */
+  events: HubEvent[]
+}
+export interface Alerts { on: boolean; minutes: number; degraded: boolean }
+/** Without `link` the saved address stays; an empty one turns alerts off. */
+export interface AlertsInput { link?: string; minutes: number; degraded: boolean }
 
 export interface Found {
   name: string
@@ -47,6 +76,10 @@ export interface Api {
   control(id: string, action: Action, password: string): Promise<void>
   discover(): Promise<Found[]>
   getConfig(): Promise<Config>
+  getHistory(): Promise<History>
+  getLogs(id: string, container: string, password: string): Promise<string>
+  getAlerts(): Promise<Alerts>
+  saveAlerts(alerts: AlertsInput, password: string): Promise<void>
   setUp(code: string, password: string): Promise<void>
 }
 

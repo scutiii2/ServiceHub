@@ -12,5 +12,10 @@ export const hubApi = (): Api => ({
     request(`services/${id}/${action}`, { method: 'POST', headers: { 'X-Hub-Password': password }, timeoutMs: CONTROL_TIMEOUT_MS }),
   discover: () => request('discover'),
   getConfig: () => request('config'),
+  getHistory: () => request('history'),
+  getLogs: async (id, container, password) =>
+    (await request<{ text: string }>(`services/${id}/logs?container=${encodeURIComponent(container)}`, { headers: { 'X-Hub-Password': password } })).text,
+  getAlerts: () => request('alerts'),
+  saveAlerts: (body, password) => request('alerts', { method: 'PUT', body, headers: { 'X-Hub-Password': password } }),
   setUp: (code, password) => request('setup', { method: 'POST', body: { code, password } }),
 })

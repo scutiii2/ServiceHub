@@ -50,6 +50,9 @@ class FakeControl(DockerControl):
     async def infos(self, ports):
         return {p: self._info(p) for p in ports}
 
+    async def logs(self, port, name, lines):
+        return f"{port} {name} {lines}"
+
     async def act(self, port, action):
         if port not in self.state:
             raise HTTPException(404, "missing")
@@ -57,12 +60,17 @@ class FakeControl(DockerControl):
         return self._info(port)
 
 
+@upstream.post("/alerts-topic")
+async def _t():
+    return {}
+
+
 @pytest.fixture
 async def hub(tmp_path):
     # One client routed to the fake upstream in-process; the hub uses it for health and proxying.
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=upstream))
     registry = Registry(tmp_path / "s.json")
-    app = create_app(registry, client, FakeControl())
+    app = create_app(registry, client, FakeControl(), watch=False)
     async with app.router.lifespan_context(app):
         state = registry.state
         assert state.setup(state.issue_code(), PASSWORD)
@@ -117,7 +125,7 @@ async def test_container_control_needs_password(hub):
 
 
 async def test_control_is_closed_until_the_setup_code_is_used(tmp_path, capsys):
-    app = create_app(Registry(tmp_path / "s.json"), httpx.AsyncClient(), FakeControl())
+    app = create_app(Registry(tmp_path / "s.json"), httpx.AsyncClient(), FakeControl(), watch=False)
     async with app.router.lifespan_context(app):
         code = capsys.readouterr().out.split("setup code: ")[1].split()[0]
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://hub") as c:
@@ -225,3 +233,26 @@ async def test_pages_come_with_their_files_and_setup_refuses_frames(hub):
     setup = await hub.get("/setup")
     assert setup.text == page.text and setup.headers["cache-control"] == "no-store"
     assert "frame-ancestors 'none'" in setup.headers["content-security-policy"]
+
+
+async def test_logs_need_the_password(hub):
+    sid = (await hub.post("/api/services", json={"name": "c", "url": "http://x:1"})).json()["id"]
+    assert (await hub.get(f"/api/services/{sid}/logs?container=web")).status_code == 401
+    assert (await hub.get(f"/api/services/{sid}/logs?container=web&lines=5", headers=PW)).json() == {"text": "1 web 5"}
+    assert (await hub.get(f"/api/services/{sid}/logs?container=web&lines=0", headers=PW)).status_code == 422
+
+
+async def test_alert_address_is_tested_kept_secret_and_needs_the_password(hub, tmp_path):
+    link = "http://ntfy.local/alerts-topic"
+    assert (await hub.put("/api/alerts", json={"link": link})).status_code == 401
+    assert (await hub.put("/api/alerts", json={"link": "ftp://x"}, headers=PW)).status_code == 422
+    assert (await hub.put("/api/alerts", json={"link": "http://ntfy.local/missing"}, headers=PW)).status_code == 502
+    assert (await hub.get("/api/alerts")).json() == {"on": False, "minutes": 5, "degraded": False}
+
+    assert (await hub.put("/api/alerts", json={"link": link, "minutes": 9}, headers=PW)).status_code == 204
+    assert (await hub.put("/api/alerts", json={"degraded": True}, headers=PW)).status_code == 204  # keeps the address
+    assert (await hub.get("/api/alerts")).json() == {"on": True, "minutes": 5, "degraded": True}
+    assert b"alerts-topic" not in (tmp_path / "s.json.sqlite3").read_bytes()
+
+    assert (await hub.put("/api/alerts", json={"link": ""}, headers=PW)).status_code == 204
+    assert (await hub.get("/api/alerts")).json()["on"] is False

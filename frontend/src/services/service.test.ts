@@ -4,7 +4,7 @@ import { actionsOf, pageUrl, statusOf } from './service'
 
 const make = (fields: Partial<Service>): Service => ({
   id: 'a', name: 'A', url: 'http://x:1', admin_path: '/admin/', open_url: '', direct: false, new_tab: false,
-  up: true, kind: 'container', state: 'running', members: ['a'], project: null, ...fields,
+  up: true, kind: 'container', state: 'running', members: ['a'], project: null, containers: [], since: null, ...fields,
 })
 
 test('the state and the actions follow the containers, or only /health without them', () => {

@@ -1,6 +1,4 @@
-import type { Action, Service } from '../api/api'
-
-export type Tone = 'ok' | 'fail' | 'part'
+import type { Action, Service, Tone } from '../api/api'
 
 /** The hub can start and stop it. */
 export const hasControl = ({ kind }: Pick<Service, 'kind'>) => kind === 'container' || kind === 'compose'
