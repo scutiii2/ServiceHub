@@ -13,6 +13,8 @@ test('the state and the actions follow the containers, or only /health without t
   expect(see({ up: false })).toEqual(['Not answering', 'stop,restart'])
   expect(see({ state: 'exited', up: false })).toEqual(['Stopped', 'start'])
   expect(see({ kind: 'compose', state: 'partial' })).toEqual(['Degraded', 'start,stop,restart'])
+  expect(see({ kind: 'compose', state: 'partial', up: false })).toEqual(['Not answering', 'start,stop,restart'])
+  expect(statusOf(make({ kind: 'compose', state: 'partial', up: false })).tone).toBe('fail')
   expect(see({ kind: 'missing', state: 'missing' })).toEqual(['Online', ''])
   expect(see({ kind: null, state: null, up: false })).toEqual(['Offline', ''])
 })

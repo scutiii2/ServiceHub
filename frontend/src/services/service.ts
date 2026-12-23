@@ -10,8 +10,8 @@ const isDown = ({ state }: Service) => state === 'exited' || state === 'missing'
 export function statusOf(service: Service): { tone: Tone; text: string } {
   if (!hasControl(service)) return service.up ? { tone: 'ok', text: 'Online' } : { tone: 'fail', text: 'Offline' }
   if (isDown(service)) return { tone: 'fail', text: 'Stopped' }
-  if (service.state !== 'running') return { tone: 'part', text: 'Degraded' }
-  return service.up ? { tone: 'ok', text: 'Running' } : { tone: 'part', text: 'Not answering' }
+  if (!service.up) return { tone: 'fail', text: 'Not answering' }
+  return service.state === 'running' ? { tone: 'ok', text: 'Running' } : { tone: 'part', text: 'Degraded' }
 }
 
 export function actionsOf(service: Service): Action[] {
