@@ -35,6 +35,7 @@ DEPLOY_PATHS = [
     "web",
     "README.md",
     "deployment.md",  # README links to it
+    "CHANGELOG.md",
 ]
 # tests/ is not in DEPLOY_PATHS, so it never reaches live.
 EXCLUDE_DIRS: set[str] = set()

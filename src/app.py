@@ -1,14 +1,13 @@
 """ServiceHub: one admin page that lists registered model/tool services and shows each admin UI in an iframe.
 
-Registry lives in a JSON file. Health = GET <url>/health. /s/<id>/... reverse-proxies to the service
+Registry and admin credentials live in SQLite. Health = GET <url>/health. /s/<id>/... reverse-proxies to the service
 so the browser only talks to the hub (one port, no mixed content, no frame-header problems).
 """
 import asyncio
-import hmac
-import json
 import os
 import re
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -18,13 +17,18 @@ from docker.errors import DockerException
 import docker
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, field_validator
 from starlette.background import BackgroundTask
+
+if __package__:
+    from .state import State, valid_password
+else:
+    from state import State, valid_password
 
 DATA_FILE = Path(os.environ.get("HUB_DATA", "data/services.json"))
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 PORT = int(os.environ.get("HUB_PORT", "29880"))
-ADMIN_PASSWORD = os.environ.get("HUB_ADMIN_PASSWORD", "")  # guards start/stop/restart only; empty = control disabled
 DOCKER_HOST = os.environ.get("HUB_DOCKER_HOST", "host.docker.internal")  # how this container reaches ports published on the host
 PROBE_TIMEOUT = 3.0
 HEALTH_TIMEOUT = 6.0  # MiniCPM /health takes ~2 s while Ollama is down
@@ -161,63 +165,74 @@ def service_port(svc: dict) -> int:
 
 
 class Registry:
-    """JSON-file store. Single process; writes are atomic via replace."""
+    """Transactional service registry, imported once from the old JSON path."""
 
     def __init__(self, path: Path):
-        self.path = path
-        self._lock = asyncio.Lock()
+        self.state = State(path)
 
     def load(self) -> list[dict]:
-        try:
-            return json.loads(self.path.read_text("utf-8"))
-        except FileNotFoundError:
-            return []
-
-    def _save(self, items: list[dict]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(items, indent=2), "utf-8")
-        tmp.replace(self.path)
+        return self.state.services()
 
     async def add(self, svc: ServiceIn) -> dict:
-        async with self._lock:
-            items = self.load()
-            item = {"id": uuid.uuid4().hex[:8], **svc.model_dump()}
-            self._save(items + [item])
-            return item
+        item = {"id": uuid.uuid4().hex[:8], **svc.model_dump()}
+        await asyncio.to_thread(self.state.update_services, lambda items: items.append(item))
+        return item
 
     async def update(self, sid: str, svc: ServiceIn) -> dict:
-        async with self._lock:
-            items = self.load()
-            for i, it in enumerate(items):
-                if it["id"] == sid:
-                    items[i] = {"id": sid, **svc.model_dump()}
-                    self._save(items)
-                    return items[i]
-        raise HTTPException(404, "unknown service")
+        item = {"id": sid, **svc.model_dump()}
+
+        def change(items):
+            for index, old in enumerate(items):
+                if old["id"] == sid:
+                    items[index] = item
+                    return
+            raise HTTPException(404, "unknown service")
+
+        await asyncio.to_thread(self.state.update_services, change)
+        return item
 
     async def remove(self, sid: str) -> None:
-        async with self._lock:
-            items = self.load()
-            kept = [i for i in items if i["id"] != sid]
-            if len(kept) == len(items):
-                raise HTTPException(404, "unknown service")
-            self._save(kept)
+        def change(items):
+            for index, item in enumerate(items):
+                if item["id"] == sid:
+                    del items[index]
+                    return
+            raise HTTPException(404, "unknown service")
+
+        await asyncio.to_thread(self.state.update_services, change)
 
     def get(self, sid: str) -> dict:
-        for it in self.load():
-            if it["id"] == sid:
-                return it
+        for item in self.load():
+            if item["id"] == sid:
+                return item
         raise HTTPException(404, "unknown service")
+
+
+class SetupIn(BaseModel):
+    code: str
+    password: str
 
 
 def create_app(registry: Registry | None = None, client: httpx.AsyncClient | None = None,
-               control: DockerControl | None = None, password: str | None = None) -> FastAPI:
-    secret = ADMIN_PASSWORD if password is None else password
+               control: DockerControl | None = None) -> FastAPI:
     reg = registry or Registry(DATA_FILE)
+    state = reg.state
     ctl = control or DockerControl()
     http = client or httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=HEALTH_TIMEOUT), follow_redirects=False)
-    app = FastAPI(title="ServiceHub", docs_url=None, redoc_url=None)
+    password_gate = asyncio.Lock()
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        await asyncio.to_thread(state.initialize)
+        if code := await asyncio.to_thread(state.issue_code):
+            print(f"ServiceHub setup code: {code}", flush=True)
+        try:
+            yield
+        finally:
+            if client is None:
+                await http.aclose()
+
+    app = FastAPI(title="ServiceHub", docs_url=None, redoc_url=None, lifespan=lifespan)
 
     async def health(svc: dict) -> dict:
         try:
@@ -228,7 +243,7 @@ def create_app(registry: Registry | None = None, client: httpx.AsyncClient | Non
 
     @app.get("/api/services")
     async def list_services():
-        items = reg.load()
+        items = await asyncio.to_thread(reg.load)
         rows, infos = await asyncio.gather(
             asyncio.gather(*(health(s) for s in items)),
             ctl.infos(sorted({service_port(s) for s in items})),
@@ -240,7 +255,7 @@ def create_app(registry: Registry | None = None, client: httpx.AsyncClient | Non
     async def discover():
         """Containers on this Docker host that publish a port, with a /health probe, ready to add."""
         found = await ctl.discover()
-        have = {service_port(x) for x in reg.load()}
+        have = {service_port(x) for x in await asyncio.to_thread(reg.load)}
 
         async def probe(c: dict) -> dict:
             url = f"http://{DOCKER_HOST}:{c['port']}"
@@ -257,18 +272,33 @@ def create_app(registry: Registry | None = None, client: httpx.AsyncClient | Non
 
     @app.get("/api/config")
     async def config():
-        return {"control_enabled": bool(secret)}
+        return {"control_enabled": not await asyncio.to_thread(state.needs_setup)}
+
+    @app.post("/api/setup", status_code=204)
+    async def setup(data: SetupIn):
+        if not valid_password(data.password):
+            raise HTTPException(422, "Use 12–128 printable ASCII characters without spaces.")
+        if len(data.code) != 32:
+            raise HTTPException(401, "Invalid or expired setup code.")
+        if password_gate.locked():
+            raise HTTPException(429, "Another password check is running. Try again.")
+        async with password_gate:
+            if not await asyncio.to_thread(state.setup, data.code, data.password):
+                raise HTTPException(401, "Invalid or expired setup code.")
 
     @app.post("/api/services/{sid}/{action}")
     async def control_service(sid: str, action: str, request: Request):
         if action not in DockerControl.ACTIONS:
             raise HTTPException(404, "unknown action")
-        if not secret:
-            raise HTTPException(403, "control disabled: set HUB_ADMIN_PASSWORD on the hub")
-        if not hmac.compare_digest(request.headers.get("x-hub-password", "").encode(), secret.encode()):
-            await asyncio.sleep(1)  # slows password guessing
-            raise HTTPException(401, "wrong password")
-        return await ctl.act(service_port(reg.get(sid)), action)
+        if password_gate.locked():
+            raise HTTPException(429, "Another password check is running. Try again.")
+        async with password_gate:
+            if await asyncio.to_thread(state.needs_setup):
+                raise HTTPException(403, "Set up the admin password first.")
+            if not await asyncio.to_thread(state.check_password, request.headers.get("x-hub-password", "")):
+                await asyncio.sleep(1)
+                raise HTTPException(401, "wrong password")
+        return await ctl.act(service_port(await asyncio.to_thread(reg.get, sid)), action)
 
     @app.post("/api/services", status_code=201)
     async def add_service(svc: ServiceIn):
@@ -282,17 +312,18 @@ def create_app(registry: Registry | None = None, client: httpx.AsyncClient | Non
     async def delete_service(sid: str):
         await reg.remove(sid)
 
-    @app.get("/healthz")
+    @app.get("/health")
+    @app.get("/healthz", include_in_schema=False)
     async def healthz():
         return {"ok": True}
 
     @app.api_route("/s/{sid}/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"])
     async def proxy(sid: str, path: str, request: Request):
-        base = reg.get(sid)["url"]
+        base = (await asyncio.to_thread(reg.get, sid))["url"]
         target = f"{base}/{path}"
         if request.url.query:
             target += "?" + request.url.query
-        headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP | {"origin", "referer"}}
+        headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP | {"origin", "referer", "x-hub-password"}}
         try:
             up = await http.send(
                 http.build_request(request.method, target, headers=headers, content=request.stream()),
@@ -311,10 +342,30 @@ def create_app(registry: Registry | None = None, client: httpx.AsyncClient | Non
 
     @app.get("/")
     async def index():
-        return FileResponse(WEB_DIR / "index.html")
+        return FileResponse(WEB_DIR / "index.html", headers={"Cache-Control": "no-cache"})
 
+    @app.get("/setup")
+    async def setup_page():
+        return FileResponse(WEB_DIR / "index.html", headers={"Cache-Control": "no-store",
+                            "Content-Security-Policy": "frame-ancestors 'none'; base-uri 'none'; form-action 'none'"})
+
+    app.mount("/assets", StaticFiles(directory=WEB_DIR / "assets", check_dir=False))
     return app
 
 
+async def reset_password() -> None:
+    state = State(DATA_FILE)
+    await asyncio.to_thread(state.initialize)
+    code = await asyncio.to_thread(state.issue_code, reset=True)
+    print(f"ServiceHub setup code: {code}")
+
+
 if __name__ == "__main__":
-    uvicorn.run(create_app(), host="0.0.0.0", port=PORT)
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("command", nargs="?", choices=("reset-password",))
+    if parser.parse_args().command == "reset-password":
+        asyncio.run(reset_password())
+    else:
+        uvicorn.run(create_app(), host="0.0.0.0", port=PORT)

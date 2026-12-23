@@ -1,8 +1,12 @@
+import re
+
 import httpx
 import pytest
 from fastapi import FastAPI, HTTPException, Response
 
 from app import PORT, DockerControl, Registry, create_app
+
+PASSWORD = "hub-admin-pass"
 
 # Fake upstream service: /health, /admin/ (html), /echo (POST body), redirect.
 upstream = FastAPI()
@@ -57,9 +61,13 @@ class FakeControl(DockerControl):
 async def hub(tmp_path):
     # One client routed to the fake upstream in-process; the hub uses it for health and proxying.
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=upstream))
-    app = create_app(Registry(tmp_path / "s.json"), client, FakeControl(), password="pw")
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://hub") as c:
-        yield c
+    registry = Registry(tmp_path / "s.json")
+    app = create_app(registry, client, FakeControl())
+    async with app.router.lifespan_context(app):
+        state = registry.state
+        assert state.setup(state.issue_code(), PASSWORD)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://hub") as c:
+            yield c
 
 
 async def test_register_health_proxy(hub):
@@ -89,7 +97,7 @@ async def test_validation_and_delete(hub):
     assert (await hub.get(f"/s/{sid}/admin/")).status_code == 404
 
 
-PW = {"X-Hub-Password": "pw"}
+PW = {"X-Hub-Password": PASSWORD}
 
 
 async def test_container_control_needs_password(hub):
@@ -108,12 +116,38 @@ async def test_container_control_needs_password(hub):
     assert (await hub.post(f"/api/services/{other}/start", headers=PW)).status_code == 404
 
 
-async def test_control_disabled_without_password(tmp_path):
-    app = create_app(Registry(tmp_path / "s.json"), httpx.AsyncClient(), FakeControl(), password="")
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://hub") as c:
-        sid = (await c.post("/api/services", json={"name": "c", "url": "http://x:1"})).json()["id"]
-        assert (await c.get("/api/config")).json() == {"control_enabled": False}
-        assert (await c.post(f"/api/services/{sid}/stop", headers=PW)).status_code == 403
+async def test_control_is_closed_until_the_setup_code_is_used(tmp_path, capsys):
+    app = create_app(Registry(tmp_path / "s.json"), httpx.AsyncClient(), FakeControl())
+    async with app.router.lifespan_context(app):
+        code = capsys.readouterr().out.split("setup code: ")[1].split()[0]
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://hub") as c:
+            sid = (await c.post("/api/services", json={"name": "c", "url": "http://x:1"})).json()["id"]
+            assert (await c.get("/api/config")).json() == {"control_enabled": False}
+            assert (await c.post(f"/api/services/{sid}/stop", headers=PW)).status_code == 403
+
+            assert (await c.post("/api/setup", json={"code": "x" * len(code), "password": PASSWORD})).status_code == 401
+            assert (await c.post("/api/setup", json={"code": code, "password": "short"})).status_code == 422
+            assert (await c.post("/api/setup", json={"code": code, "password": PASSWORD})).status_code == 204
+            assert (await c.post("/api/setup", json={"code": code, "password": "another-pass-1"})).status_code == 401
+            assert (await c.post(f"/api/services/{sid}/stop", headers=PW)).json()["state"] == "exited"
+    assert PASSWORD.encode() not in (tmp_path / "s.json.sqlite3").read_bytes()
+
+
+def test_old_json_registry_is_imported_once_and_reset_clears_the_password(tmp_path):
+    old = tmp_path / "s.json"
+    old.write_text('[{"id": "a", "name": "n", "url": "http://x:1"}]', "utf-8")
+    state = Registry(old).state
+    state.initialize()
+    assert [s["id"] for s in state.services()] == ["a"]
+
+    old.write_text("[]", "utf-8")
+    state.initialize()
+    assert [s["id"] for s in state.services()] == ["a"]
+
+    assert state.setup(state.issue_code(), PASSWORD)
+    assert state.check_password(PASSWORD) and state.issue_code() is None
+    assert state.issue_code(reset=True)
+    assert state.needs_setup() and not state.check_password(PASSWORD)
 
 
 class FakeContainer:
@@ -181,3 +215,13 @@ def test_candidates_group_compose_and_skip_loopback_and_hub_port():
     hub_self = FakeContainer("servicehub", [PORT])
     got = DockerControl._candidates([lb, api, solo, local, hub_self])
     assert sorted((c["name"], c["port"], c["kind"]) for c in got) == [("solo", 29300, "container"), ("svc", 29200, "compose")]
+
+
+async def test_pages_come_with_their_files_and_setup_refuses_frames(hub):
+    page = await hub.get("/")
+    assert page.headers["cache-control"] == "no-cache"  # a new version names new asset files
+    script = re.search(r'src="\./(assets/[^"]+\.js)"', page.text)[1]
+    assert (await hub.get("/" + script)).status_code == 200
+    setup = await hub.get("/setup")
+    assert setup.text == page.text and setup.headers["cache-control"] == "no-store"
+    assert "frame-ancestors 'none'" in setup.headers["content-security-policy"]

@@ -7,7 +7,7 @@
 web
 
 ## Stack
-Existing: FastAPI backend serving one static `web/index.html` (vanilla JS, no build step). Mockup is a standalone static HTML file.
+FastAPI backend serving `web/`, built from `frontend/` (Vue 3, Vite) with the look of `Templates/ConsoleTemplate`. Mockup is a standalone static HTML file.
 
 ## Users
 Solo owner running a home ZimaOS device with model and tool services in Docker. Opens a service's admin UI, glances at health, occasionally starts/stops/restarts a container. LAN only.
@@ -28,7 +28,7 @@ Health dots; `container`/`compose` tag; closeable risk warning listing affected 
 Direction pinned by user: clean, light and airy with lots of whitespace, minimal chrome with content first, dark mode as well.
 
 ## Evidence on Hand
-Current UI in `web/index.html`. No logo or brand assets.
+Current UI in `frontend/`. No logo or brand assets.
 
 ## Product Principles
 1. The embedded admin UI is the product; the hub frame should recede.
