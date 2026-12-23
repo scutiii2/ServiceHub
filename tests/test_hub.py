@@ -97,6 +97,23 @@ async def test_register_health_proxy(hub):
     assert r.headers["location"] == f"/s/{sid}/admin/"
 
 
+async def test_a_slow_service_gets_more_time_than_a_health_check(tmp_path):
+    limits = {}
+
+    async def answer(request):
+        limits[request.url.path] = request.extensions["timeout"]
+        return httpx.Response(200, stream=httpx.ByteStream(b"{}"))
+
+    registry = Registry(tmp_path / "services.json")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as client:
+        app = create_app(registry, client, FakeControl(), watch=False)
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://hub") as hub:
+            sid = (await hub.post("/api/services", json={"name": "Slow", "url": "http://slow"})).json()["id"]
+            assert (await hub.post(f"/s/{sid}/build")).status_code == 200
+    assert limits["/build"]["read"] == 600
+    assert limits["/build"]["connect"] < 10
+
+
 async def test_validation_and_delete(hub):
     assert (await hub.post("/api/services", json={"name": "x", "url": "ftp://x"})).status_code == 422
     sid = (await hub.post("/api/services", json={"name": "x", "url": "http://x:1"})).json()["id"]
