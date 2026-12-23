@@ -3,14 +3,19 @@
 Central admin UI for the model and tool services. Register each service by URL; click it to open its admin page inside the hub.
 
 - Register: name + base URL (e.g. `http://192.168.1.10:29202`). Admin path defaults to `/admin/`.
-- Overview: every service with its state and address. The hub opens on the service you used last.
+- Overview: what is down or degraded comes first, with the reason, how long, the log and a Start or Restart button. Below: one card per compose project with its containers, CPU, memory and the last 24 hours, then the list of what happened. The hub opens on the service you used last.
+- Go to a service: `Ctrl K`, then type a name, project or port. Pin a service to put it first (kept in this browser).
+- Service page: the tabs Page, Containers, Logs and History. The admin page stays loaded while you look at another tab.
+- Logs: the last 300 lines of a container. They need the admin password, because logs can show secrets. A page reload locks them again.
+- History: the hub checks every service every 30 s and keeps 24 hours and the last 200 changes.
+- Alerts: the bell on the overview. The hub posts a plain text message to one web address (an [ntfy](https://ntfy.sh) topic, for example) when a service is down for the minutes you set, and again when it is back. Saving sends a test message and needs the admin password. The address is stored encrypted.
 - Discover: the Discover page lists Docker containers that publish a port (one row per compose project), probes `/health`, and adds one with a click. URLs use `HUB_DOCKER_HOST` (default `host.docker.internal`).
-- Edit: the ✎ button on a service card or above its page. Remove is in the same dialog.
+- Edit: the ✎ button above the page of a service. Remove is in the same dialog.
 - Health dot: `GET <url>/health`, refreshed every 15 s.
 - Default mode proxies through the hub (`/s/<id>/...`), so the browser only needs the hub port. Tick "Open directly" to iframe the service URL itself, or "Open in a new tab" (with an optional "Link address" when the browser reaches the service under another name than the hub container does, e.g. `host.docker.internal` vs `scutiserver1.local`) for pages that refuse framing (`frame-ancestors 'none'`, like the Citadel admin apps): the hub then shows a link instead of a frame.
-- Start / Stop / Restart require admin setup: the hub finds the Docker container that publishes the port in the service URL. If it belongs to a compose project, the whole project is the target (replicas, load balancer, Ollama). A tag shows `container` or `compose`, and a closeable warning lists every container affected each time you select the service. Needs `/var/run/docker.sock` (already in `docker-compose.yml`). Services outside Docker, or on another machine, show no controls. Ports must be unique per service.
+- Start / Stop / Restart require admin setup: the hub finds the Docker container that publishes the port in the service URL. If it belongs to a compose project, the whole project is the target (replicas, load balancer, Ollama). The dialog names the project, its container count and every other service it reaches. Needs `/var/run/docker.sock` (already in `docker-compose.yml`). Services outside Docker, or on another machine, show no controls. Ports must be unique per service.
 - Start / Stop / Restart stay disabled until admin setup. Listing, opening and adding services still need no password. Use ServiceHub only on a trusted network.
-- The registry and admin password hash live in `services.json.sqlite3` (`/data/services.json.sqlite3` in Docker). On first start, the hub imports the old registry and leaves the JSON file unchanged.
+- The registry, history, alert settings and admin password hash live in `services.json.sqlite3` (`/data/services.json.sqlite3` in Docker). The key for the alert address is `secret.key` beside it. On first start, the hub imports the old registry and leaves the JSON file unchanged.
 
 ## Run
 ```bash

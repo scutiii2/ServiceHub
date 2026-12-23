@@ -50,7 +50,7 @@ git pull
 docker compose up -d --build
 ```
 
-Back up and keep the `servicehub_data` volume. The hub imports `/data/services.json` into `/data/services.json.sqlite3` without modifying the old file. Remove the obsolete admin password entry from your deployment `.env` yourself. Use the startup log code to set the new admin password. Rollback to the old version uses the old JSON snapshot and will not see registry edits made after migration.
+Back up and keep the `servicehub_data` volume, with its `secret.key`: without this key, the saved alert address cannot be read and must be entered again. The hub imports `/data/services.json` into `/data/services.json.sqlite3` without modifying the old file. Remove the obsolete admin password entry from your deployment `.env` yourself. Use the startup log code to set the new admin password. Rollback to the old version uses the old JSON snapshot and will not see registry edits made after migration.
 
 ## Reset the admin password
 

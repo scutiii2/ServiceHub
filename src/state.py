@@ -3,9 +3,18 @@ import hashlib
 import hmac
 import json
 import secrets
+import os
 import sqlite3
+import time
 from contextlib import contextmanager
 from pathlib import Path
+
+from cryptography.fernet import Fernet, InvalidToken
+
+SLOT = 1800  # seconds in one part of the history
+SLOTS = 48
+EVENTS = 200
+ALERTS = {"link": "", "minutes": 5, "degraded": False}
 
 
 def password_hash(password: str, salt: str) -> str:
@@ -38,6 +47,10 @@ class State:
     def initialize(self) -> None:
         with self.connect(write=True) as db:
             db.execute("CREATE TABLE IF NOT EXISTS state (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS history (service TEXT, slot INTEGER, ok INTEGER DEFAULT 0,"
+                       " part INTEGER DEFAULT 0, fail INTEGER DEFAULT 0, PRIMARY KEY (service, slot))")
+            db.execute("CREATE TABLE IF NOT EXISTS current (service TEXT PRIMARY KEY, tone TEXT, since INTEGER, alerted INTEGER DEFAULT 0)")
+            db.execute("CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, at INTEGER, service TEXT, tone TEXT, text TEXT)")
             if not db.execute("SELECT 1 FROM state WHERE name = 'services'").fetchone():
                 try:
                     old = json.loads(self.legacy_path.read_text(encoding="utf-8"))
@@ -91,3 +104,86 @@ class State:
     def check_password(self, password: str) -> bool:
         salt, _, saved = self._get("password").partition(":")
         return bool(saved and valid_password(password) and hmac.compare_digest(saved, password_hash(password, salt)))
+
+    # What the monitor saw.
+    def record(self, tones: dict[str, str], events: list[tuple[str, str, str]], now: int) -> None:
+        """Counts one check of every service. `events`: (service, its new state, text)."""
+        slot = now // SLOT
+        with self.connect(write=True) as db:
+            for service, tone in tones.items():
+                column = {"ok": "ok", "part": "part", "fail": "fail"}[tone]
+                db.execute(f"INSERT INTO history (service, slot, {column}) VALUES (?, ?, 1)"
+                           f" ON CONFLICT (service, slot) DO UPDATE SET {column} = {column} + 1", (service, slot))
+            for service, tone, text in events:
+                db.execute("INSERT INTO current (service, tone, since) VALUES (?, ?, ?) ON CONFLICT (service)"
+                           " DO UPDATE SET tone = excluded.tone, since = excluded.since,"
+                           " alerted = CASE excluded.tone WHEN 'fail' THEN 0 ELSE alerted END", (service, tone, now))
+                if text:
+                    self._event(db, service, tone, text, now)
+            db.execute("DELETE FROM history WHERE slot <= ?", (slot - SLOTS,))
+
+    @staticmethod
+    def _event(db, service: str, tone: str, text: str, now: int) -> None:
+        db.execute("INSERT INTO events (at, service, tone, text) VALUES (?, ?, ?, ?)", (now, service, tone, text))
+        db.execute("DELETE FROM events WHERE id <= (SELECT MAX(id) FROM events) - ?", (EVENTS,))
+
+    def add_event(self, service: str, tone: str, text: str) -> None:
+        with self.connect(write=True) as db:
+            self._event(db, service, tone, text, int(time.time()))
+
+    def current(self) -> dict[str, dict]:
+        with self.connect() as db:
+            rows = db.execute("SELECT service, tone, since, alerted FROM current").fetchall()
+        return {service: {"tone": tone, "since": since, "alerted": bool(alerted)} for service, tone, since, alerted in rows}
+
+    def mark_alerted(self, services: list[str], alerted: bool) -> None:
+        with self.connect(write=True) as db:
+            db.executemany("UPDATE current SET alerted = ? WHERE service = ?", [(alerted, service) for service in services])
+
+    def forget(self, service: str) -> None:
+        with self.connect(write=True) as db:
+            for table in ("history", "current", "events"):
+                db.execute(f"DELETE FROM {table} WHERE service = ?", (service,))
+
+    def history(self, now: int | None = None) -> dict:
+        """Per service the last 48 half hours, oldest first; null while the hub was not running."""
+        first = (now or int(time.time())) // SLOT - SLOTS + 1
+        with self.connect() as db:
+            rows = db.execute("SELECT service, slot, ok, part, fail FROM history WHERE slot >= ?", (first,)).fetchall()
+            events = db.execute("SELECT at, service, tone, text FROM events ORDER BY id DESC LIMIT 100").fetchall()
+        services: dict[str, dict] = {}
+        for service, slot, ok, part, fail in rows:
+            entry = services.setdefault(service, {"day": [None] * SLOTS, "checks": 0, "down": 0})
+            if slot - first < SLOTS:
+                entry["day"][slot - first] = "fail" if fail else "part" if part else "ok"
+            entry["checks"] += ok + part + fail
+            entry["down"] += fail
+        return {"start": first * SLOT,
+                "services": {key: {"day": e["day"], "uptime": round(100 * (1 - e["down"] / e["checks"]), 1)} for key, e in services.items()},
+                "events": [{"at": at, "service": service, "tone": tone, "text": text} for at, service, tone, text in events]}
+
+    # Alert settings. The address can hold a token, so it is encrypted with a key file beside the database.
+    def _cipher(self) -> Fernet:
+        path = self.path.with_name("secret.key")
+        try:
+            handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            return Fernet(path.read_bytes())
+        with os.fdopen(handle, "wb") as file:
+            key = Fernet.generate_key()
+            file.write(key)
+        return Fernet(key)
+
+    def alerts(self) -> dict:
+        saved = {**ALERTS, **json.loads(self._get("alerts") or "{}")}
+        if saved["link"]:
+            try:
+                saved["link"] = self._cipher().decrypt(saved["link"].encode()).decode()
+            except InvalidToken:
+                saved["link"] = ""  # the key file was replaced: alerts are off until set again
+        return saved
+
+    def save_alerts(self, data: dict) -> None:
+        link = data["link"] and self._cipher().encrypt(data["link"].encode()).decode()
+        with self.connect(write=True) as db:
+            db.execute("REPLACE INTO state VALUES ('alerts', ?)", (json.dumps({**data, "link": link}),))

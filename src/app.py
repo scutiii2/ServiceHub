@@ -13,22 +13,23 @@ from urllib.parse import urlsplit
 
 import httpx
 import uvicorn
-from docker.errors import DockerException
-import docker
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 from starlette.background import BackgroundTask
 
 if __package__:
+    from .docker_control import PORT, DockerControl
+    from .monitor import Monitor, tone_of
     from .state import State, valid_password
 else:
+    from docker_control import PORT, DockerControl
+    from monitor import Monitor, tone_of
     from state import State, valid_password
 
 DATA_FILE = Path(os.environ.get("HUB_DATA", "data/services.json"))
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
-PORT = int(os.environ.get("HUB_PORT", "29880"))
 DOCKER_HOST = os.environ.get("HUB_DOCKER_HOST", "host.docker.internal")  # how this container reaches ports published on the host
 PROBE_TIMEOUT = 3.0
 HEALTH_TIMEOUT = 6.0  # MiniCPM /health takes ~2 s while Ollama is down
@@ -65,98 +66,6 @@ class ServiceIn(BaseModel):
         if not v:
             raise ValueError("name required")
         return v
-
-
-class DockerControl:
-    """Start/stop/restart containers through the mounted Docker socket, like Citadel's server_manager.
-
-    Nothing is configured per service: the container is found from the service URL's port, i.e. the
-    container that publishes that host port. If it belongs to a compose project, the whole project is
-    the target (replicas and their load balancer move together). Ports are unique per service in this
-    workspace, so a port identifies one service; a service on another machine reusing a local port would
-    be matched wrongly. The SDK is blocking, so every call runs in a worker thread.
-    """
-
-    ACTIONS = ("start", "stop", "restart")
-    PROJECT = "com.docker.compose.project"
-
-    def _client(self) -> docker.DockerClient:
-        try:
-            return docker.from_env()
-        except DockerException as e:
-            raise HTTPException(503, f"Docker unreachable (mount /var/run/docker.sock): {e}")
-
-    @classmethod
-    def _match(cls, allc: list, port: int) -> tuple[str, list]:
-        """('container', [c]) for the container publishing `port`, ('compose', project members) if it has one."""
-        hit = [c for c in allc
-               if any(b.get("HostPort") == str(port) for bs in (c.attrs["HostConfig"].get("PortBindings") or {}).values()
-                      for b in bs or [])]
-        if not hit:
-            return "missing", []
-        project = hit[0].labels.get(cls.PROJECT)
-        if project:
-            return "compose", [c for c in allc if c.labels.get(cls.PROJECT) == project]
-        return "container", hit[:1]
-
-    @staticmethod
-    def _info(kind: str, containers: list) -> dict:
-        states = {c.status for c in containers}
-        state = "missing" if not states else states.pop() if len(states) == 1 else "partial"
-        project = containers[0].labels.get(DockerControl.PROJECT) if kind == "compose" else None
-        return {"kind": kind, "state": state, "members": sorted(c.name for c in containers), "project": project}
-
-    def _infos(self, ports: list[int]) -> dict[int, dict]:
-        try:
-            allc = self._client().containers.list(all=True)  # one Docker call serves every service
-            return {p: self._info(*self._match(allc, p)) for p in ports}
-        except (HTTPException, DockerException):
-            return {p: {"kind": "unknown", "state": "unknown", "members": [], "project": None} for p in ports}
-
-    @classmethod
-    def _candidates(cls, allc: list) -> list[dict]:
-        """One entry per (compose project or container, published host port) that the host's network can reach."""
-        seen: dict[tuple, dict] = {}
-        for c in allc:
-            project = c.labels.get(cls.PROJECT)
-            for bindings in (c.attrs["HostConfig"].get("PortBindings") or {}).values():
-                for b in bindings or []:
-                    port = int(b["HostPort"]) if b.get("HostPort", "").isdigit() else 0
-                    if not port or port == PORT or b.get("HostIp", "") not in ("", "0.0.0.0", "::"):
-                        continue  # loopback-only or unpublished ports are not reachable from another container
-                    key = (project or c.name, port)
-                    if key not in seen:
-                        kind, members = cls._match(allc, port)
-                        seen[key] = {"name": project or c.name, "port": port, **cls._info(kind, members)}
-        return list(seen.values())
-
-    def _discover(self) -> list[dict]:
-        return self._candidates(self._client().containers.list(all=True))
-
-    async def discover(self) -> list[dict]:
-        try:
-            return await asyncio.to_thread(self._discover)
-        except DockerException as e:
-            raise HTTPException(503, f"Docker unreachable: {e}")
-
-    def _act(self, port: int, action: str) -> dict:
-        client = self._client()
-        try:
-            kind, containers = self._match(client.containers.list(all=True), port)
-            if not containers:
-                raise HTTPException(404, f"no Docker container publishes port {port}")
-            for c in containers:
-                getattr(c, action)()
-                c.reload()
-        except DockerException as e:
-            raise HTTPException(502, f"docker {action} failed: {e}")
-        return self._info(kind, containers)
-
-    async def infos(self, ports: list[int]) -> dict[int, dict]:
-        return await asyncio.to_thread(self._infos, ports) if ports else {}
-
-    async def act(self, port: int, action: str) -> dict:
-        return await asyncio.to_thread(self._act, port, action)
 
 
 def service_port(svc: dict) -> int:
@@ -213,22 +122,62 @@ class SetupIn(BaseModel):
     password: str
 
 
+class AlertsIn(BaseModel):
+    link: str | None = None  # None keeps the saved address, "" turns alerts off
+    minutes: int = Field(5, ge=1, le=1440)
+    degraded: bool = False
+
+    @field_validator("link")
+    @classmethod
+    def _link(cls, v: str | None) -> str | None:
+        v = v and v.strip()
+        if v and (urlsplit(v).scheme not in ("http", "https") or not urlsplit(v).netloc):
+            raise ValueError("Enter an address that starts with http:// or https://.")
+        return v
+
+
 def create_app(registry: Registry | None = None, client: httpx.AsyncClient | None = None,
-               control: DockerControl | None = None) -> FastAPI:
+               control: DockerControl | None = None, watch: bool = True) -> FastAPI:
     reg = registry or Registry(DATA_FILE)
     state = reg.state
     ctl = control or DockerControl()
     http = client or httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=HEALTH_TIMEOUT), follow_redirects=False)
     password_gate = asyncio.Lock()
 
+    async def look() -> list[dict]:
+        """Every service with its health and its containers."""
+        items = await asyncio.to_thread(reg.load)
+        rows, infos = await asyncio.gather(
+            asyncio.gather(*(health(s) for s in items)),
+            ctl.infos(sorted({service_port(s) for s in items})),
+        )
+        none = {"kind": None, "state": None, "members": [], "project": None, "containers": []}
+        return [{**r, **infos.get(service_port(r), none)} for r in rows]
+
+    monitor = Monitor(state, look, ctl.sample, http)
+
+    async def check_password(request: Request) -> None:
+        if password_gate.locked():
+            raise HTTPException(429, "Another password check is running. Try again.")
+        async with password_gate:
+            if await asyncio.to_thread(state.needs_setup):
+                raise HTTPException(403, "Set up the admin password first.")
+            if not await asyncio.to_thread(state.check_password, request.headers.get("x-hub-password", "")):
+                await asyncio.sleep(1)
+                raise HTTPException(401, "wrong password")
+
     @asynccontextmanager
     async def lifespan(_app):
         await asyncio.to_thread(state.initialize)
         if code := await asyncio.to_thread(state.issue_code):
             print(f"ServiceHub setup code: {code}", flush=True)
+        watching = asyncio.create_task(monitor.run()) if watch else None
         try:
             yield
         finally:
+            if watching:
+                watching.cancel()
+                await asyncio.gather(watching, return_exceptions=True)
             if client is None:
                 await http.aclose()
 
@@ -243,13 +192,37 @@ def create_app(registry: Registry | None = None, client: httpx.AsyncClient | Non
 
     @app.get("/api/services")
     async def list_services():
-        items = await asyncio.to_thread(reg.load)
-        rows, infos = await asyncio.gather(
-            asyncio.gather(*(health(s) for s in items)),
-            ctl.infos(sorted({service_port(s) for s in items})),
-        )
-        none = {"kind": None, "state": None, "members": [], "project": None}
-        return [{**r, **infos.get(service_port(r), none)} for r in rows]
+        rows, known = await asyncio.gather(look(), asyncio.to_thread(state.current))
+
+        def since(row: dict) -> int | None:
+            last = known.get(row["id"])
+            return last["since"] if last and last["tone"] == tone_of(row) else None  # the monitor may not know a new state yet
+
+        return [{**r, "since": since(r)} for r in rows]
+
+    @app.get("/api/history")
+    async def history():
+        return await asyncio.to_thread(state.history)
+
+    @app.get("/api/services/{sid}/logs")
+    async def logs(sid: str, container: str, request: Request, lines: int = Query(300, ge=1, le=2000)):
+        await check_password(request)
+        return {"text": await ctl.logs(service_port(await asyncio.to_thread(reg.get, sid)), container, lines)}
+
+    @app.get("/api/alerts")
+    async def alerts():
+        """The address stays here: it can hold a token, and this route is open."""
+        saved = await asyncio.to_thread(state.alerts)
+        return {"on": bool(saved["link"]), "minutes": saved["minutes"], "degraded": saved["degraded"]}
+
+    @app.put("/api/alerts", status_code=204)
+    async def save_alerts(data: AlertsIn, request: Request):
+        await check_password(request)
+        saved = await asyncio.to_thread(state.alerts)
+        link = saved["link"] if data.link is None else data.link
+        if link and not await monitor.send(link, "ServiceHub alerts are on."):
+            raise HTTPException(502, "The test message did not arrive. Nothing was saved.")
+        await asyncio.to_thread(state.save_alerts, {"link": link, "minutes": data.minutes, "degraded": data.degraded})
 
     @app.get("/api/discover")
     async def discover():
@@ -290,15 +263,12 @@ def create_app(registry: Registry | None = None, client: httpx.AsyncClient | Non
     async def control_service(sid: str, action: str, request: Request):
         if action not in DockerControl.ACTIONS:
             raise HTTPException(404, "unknown action")
-        if password_gate.locked():
-            raise HTTPException(429, "Another password check is running. Try again.")
-        async with password_gate:
-            if await asyncio.to_thread(state.needs_setup):
-                raise HTTPException(403, "Set up the admin password first.")
-            if not await asyncio.to_thread(state.check_password, request.headers.get("x-hub-password", "")):
-                await asyncio.sleep(1)
-                raise HTTPException(401, "wrong password")
-        return await ctl.act(service_port(await asyncio.to_thread(reg.get, sid)), action)
+        await check_password(request)
+        svc = await asyncio.to_thread(reg.get, sid)
+        info = await ctl.act(service_port(svc), action)
+        done = {"start": "started", "stop": "stopped", "restart": "restarted"}[action]
+        await asyncio.to_thread(state.add_event, sid, "fail" if action == "stop" else "ok", f"{svc['name']} {done} from the hub")
+        return info
 
     @app.post("/api/services", status_code=201)
     async def add_service(svc: ServiceIn):
@@ -311,6 +281,7 @@ def create_app(registry: Registry | None = None, client: httpx.AsyncClient | Non
     @app.delete("/api/services/{sid}", status_code=204)
     async def delete_service(sid: str):
         await reg.remove(sid)
+        await asyncio.to_thread(state.forget, sid)
 
     @app.get("/health")
     @app.get("/healthz", include_in_schema=False)
