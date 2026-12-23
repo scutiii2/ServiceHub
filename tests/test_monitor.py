@@ -55,6 +55,18 @@ async def test_a_change_counts_when_two_checks_in_a_row_see_it(world):
     assert world.state.current()["a"]["since"] == T + 180
 
 
+async def test_the_start_of_a_state_is_known_only_when_the_hub_saw_it(world):
+    with world.state.connect(write=True) as db:  # a database from before the column
+        db.execute("ALTER TABLE current DROP COLUMN seen")
+        db.execute("INSERT INTO current (service, tone, since) VALUES ('a', 'fail', ?)", (T - 60,))
+    world.state.initialize()
+    world.state.initialize()
+    assert world.state.current()["a"]["seen"] is False
+    for step in (0, 30):
+        await world.monitor.check(T + step)
+    assert world.state.current()["a"] == {"tone": "ok", "since": T + 30, "alerted": False, "seen": True}
+
+
 async def test_history_keeps_a_day_and_leaves_gaps_empty(world):
     await world.monitor.check(T)
     world.up = False

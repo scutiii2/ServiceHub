@@ -50,6 +50,8 @@ class State:
             db.execute("CREATE TABLE IF NOT EXISTS history (service TEXT, slot INTEGER, ok INTEGER DEFAULT 0,"
                        " part INTEGER DEFAULT 0, fail INTEGER DEFAULT 0, PRIMARY KEY (service, slot))")
             db.execute("CREATE TABLE IF NOT EXISTS current (service TEXT PRIMARY KEY, tone TEXT, since INTEGER, alerted INTEGER DEFAULT 0)")
+            if "seen" not in [row[1] for row in db.execute("PRAGMA table_info(current)")]:  # databases before this column
+                db.execute("ALTER TABLE current ADD COLUMN seen INTEGER DEFAULT 0")
             db.execute("CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, at INTEGER, service TEXT, tone TEXT, text TEXT)")
             if not db.execute("SELECT 1 FROM state WHERE name = 'services'").fetchone():
                 try:
@@ -115,9 +117,9 @@ class State:
                 db.execute(f"INSERT INTO history (service, slot, {column}) VALUES (?, ?, 1)"
                            f" ON CONFLICT (service, slot) DO UPDATE SET {column} = {column} + 1", (service, slot))
             for service, tone, text in events:
-                db.execute("INSERT INTO current (service, tone, since) VALUES (?, ?, ?) ON CONFLICT (service)"
-                           " DO UPDATE SET tone = excluded.tone, since = excluded.since,"
-                           " alerted = CASE excluded.tone WHEN 'fail' THEN 0 ELSE alerted END", (service, tone, now))
+                db.execute("INSERT INTO current (service, tone, since, seen) VALUES (?, ?, ?, ?) ON CONFLICT (service)"
+                           " DO UPDATE SET tone = excluded.tone, since = excluded.since, seen = excluded.seen,"
+                           " alerted = CASE excluded.tone WHEN 'fail' THEN 0 ELSE alerted END", (service, tone, now, bool(text)))
                 if text:
                     self._event(db, service, tone, text, now)
             db.execute("DELETE FROM history WHERE slot <= ?", (slot - SLOTS,))
@@ -132,9 +134,11 @@ class State:
             self._event(db, service, tone, text, int(time.time()))
 
     def current(self) -> dict[str, dict]:
+        """`seen`: the hub saw the state begin. Otherwise `since` is only its first check."""
         with self.connect() as db:
-            rows = db.execute("SELECT service, tone, since, alerted FROM current").fetchall()
-        return {service: {"tone": tone, "since": since, "alerted": bool(alerted)} for service, tone, since, alerted in rows}
+            rows = db.execute("SELECT service, tone, since, alerted, seen FROM current").fetchall()
+        return {service: {"tone": tone, "since": since, "alerted": bool(alerted), "seen": bool(seen)}
+                for service, tone, since, alerted, seen in rows}
 
     def mark_alerted(self, services: list[str], alerted: bool) -> None:
         with self.connect(write=True) as db:

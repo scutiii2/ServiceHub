@@ -37,7 +37,7 @@ export interface Service extends ServiceFields {
   members: string[]
   project: string | null
   containers: Container[]
-  /** Start of its state now, in seconds; null when the hub does not know it yet. */
+  /** Start of its state now, in seconds; null when the hub did not see it begin. */
   since: number | null
 }
 

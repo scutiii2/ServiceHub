@@ -5,6 +5,7 @@ import pytest
 from fastapi import FastAPI, HTTPException, Response
 
 from app import PORT, DockerControl, Registry, create_app
+from monitor import tone_of
 
 PASSWORD = "hub-admin-pass"
 
@@ -273,3 +274,12 @@ async def test_alert_address_is_tested_kept_secret_and_needs_the_password(hub, t
 
     assert (await hub.put("/api/alerts", json={"link": ""}, headers=PW)).status_code == 204
     assert (await hub.get("/api/alerts")).json()["on"] is False
+
+
+async def test_a_service_shows_its_start_time_only_when_the_hub_saw_it(hub, tmp_path):
+    sid = (await hub.post("/api/services", json={"name": "d", "url": "http://x:1"})).json()["id"]
+    state = Registry(tmp_path / "s.json").state
+    tone = tone_of((await hub.get("/api/services")).json()[0])
+    for text, since in (("", None), ("d changed", 500)):
+        state.record({sid: tone}, [(sid, tone, text)], 500)
+        assert (await hub.get("/api/services")).json()[0]["since"] == since

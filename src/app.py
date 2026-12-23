@@ -197,7 +197,7 @@ def create_app(registry: Registry | None = None, client: httpx.AsyncClient | Non
 
         def since(row: dict) -> int | None:
             last = known.get(row["id"])
-            return last["since"] if last and last["tone"] == tone_of(row) else None  # the monitor may not know a new state yet
+            return last["since"] if last and last["seen"] and last["tone"] == tone_of(row) else None  # the monitor may not know a new state yet
 
         return [{**r, "since": since(r)} for r in rows]
 
